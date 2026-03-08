@@ -12,6 +12,31 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     
     <!-- Chart.js -->
+    <script>
+        <!-- Firebase SDKs -->
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js"></script>
+
+<script>
+  // Your Firebase configuration
+  const firebaseConfig = {
+    apiKey: "AIzaSyC5BQUPyZDFUJcc8v-Ecu8E2kAAZiL4gko",
+    authDomain: "school-portal-system-52078.firebaseapp.com",
+    projectId: "school-portal-system-52078",
+    storageBucket: "school-portal-system-52078.firebasestorage.app",
+    messagingSenderId: "226355243425",
+    appId: "1:226355243425:web:3d63796db398c73aa603e0"
+  };
+
+  // Initialize Firebase
+  const app = firebase.initializeApp(firebaseConfig);
+  const auth = firebase.auth();
+  const db = firebase.firestore();
+
+  // Example: check connection
+  console.log("Firebase initialized:", app.name);
+</script>
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     
     <!-- jsPDF & AutoTable -->
