@@ -1,0 +1,1399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CBC JSS School Results System</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- FontAwesome Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    
+    <!-- jsPDF & AutoTable -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.5.31/jspdf.plugin.autotable.min.js"></script>
+    
+    <!-- SheetJS (Excel Upload) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        brand: { 50: '#eff6ff', 100: '#dbeafe', 500: '#3b82f6', 600: '#2563eb', 900: '#1e3a8a' },
+                        cbc: { ee: '#10b981', me: '#3b82f6', ae: '#f59e0b', be: '#ef4444' }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        /* Custom Scrollbar & Animations */
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f1f1; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+        
+        .fade-in { animation: fadeIn 0.3s ease-in-out; }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        
+        #toast-container { position: fixed; bottom: 20px; right: 20px; z-index: 9999; display: flex; flex-direction: column; gap: 10px; }
+        .toast { padding: 12px 20px; border-radius: 8px; color: white; font-weight: 500; box-shadow: 0 4px 6px rgba(0,0,0,0.1); animation: slideIn 0.3s ease-out; display: flex; align-items: center; gap: 8px; }
+        .toast.success { background-color: #10b981; }
+        .toast.error { background-color: #ef4444; }
+        .toast.info { background-color: #3b82f6; }
+        @keyframes slideIn { from { transform: translateX(100%); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+        
+        .loader { border: 3px solid #f3f3f3; border-top: 3px solid #3b82f6; border-radius: 50%; width: 20px; height: 20px; animation: spin 1s linear infinite; display: inline-block; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="bg-gray-50 text-gray-800 font-sans antialiased h-screen overflow-hidden flex flex-col">
+
+    <div id="toast-container"></div>
+    <div id="app" class="h-full flex flex-col"></div>
+
+    <script>
+        // ==========================================
+        // 1. CONSTANTS & CONFIGURATION
+        // ==========================================
+        const DB_NAME = 'CBC_JSS_DB';
+        const DB_VERSION = 1;
+        
+        const ROLES = {
+            ADMIN: 'admin',
+            SUBJECT_TEACHER: 'subject_teacher',
+            CLASS_TEACHER: 'class_teacher'
+        };
+
+        const CBC_THRESHOLDS = [
+            { min: 85, label: 'Exceeding Expectation', code: 'EE', color: 'bg-emerald-100 text-emerald-800', hex: '#10b981' },
+            { min: 70, label: 'Meeting Expectation', code: 'ME', color: 'bg-blue-100 text-blue-800', hex: '#3b82f6' },
+            { min: 50, label: 'Approaching Expectation', code: 'AE', color: 'bg-yellow-100 text-yellow-800', hex: '#f59e0b' },
+            { min: 0, label: 'Below Expectation', code: 'BE', color: 'bg-red-100 text-red-800', hex: '#ef4444' }
+        ];
+
+        const CURRENT_YEAR = new Date().getFullYear().toString();
+        const TERMS = ['Term 1', 'Term 2', 'Term 3'];
+
+        // Global State
+        let AppState = {
+            user: null,
+            view: 'login', // login, admin, subject_teacher, class_teacher
+            year: CURRENT_YEAR,
+            term: TERMS[0],
+            charts: {} // Store chart instances to destroy them before re-rendering
+        };
+
+        // ==========================================
+        // 2. DATABASE LAYER (IndexedDB Wrapper)
+        // ==========================================
+        class Database {
+            constructor() { this.db = null; }
+
+            async init() {
+                return new Promise((resolve, reject) => {
+                    const request = indexedDB.open(DB_NAME, DB_VERSION);
+                    
+                    request.onupgradeneeded = (event) => {
+                        const db = event.target.result;
+                        // Users: { username, password, role, name, id }
+                        if (!db.objectStoreNames.contains('users')) {
+                            db.createObjectStore('users', { keyPath: 'username' });
+                        }
+                        // Classes: { id, name, classTeacherUsername }
+                        if (!db.objectStoreNames.contains('classes')) {
+                            db.createObjectStore('classes', { keyPath: 'id' });
+                        }
+                        // Subjects: { id, name }
+                        if (!db.objectStoreNames.contains('subjects')) {
+                            db.createObjectStore('subjects', { keyPath: 'id' });
+                        }
+                        // Assignments (Who teaches what where): { id, classId, subjectId, teacherUsername }
+                        if (!db.objectStoreNames.contains('assignments')) {
+                            const assignStore = db.createObjectStore('assignments', { keyPath: 'id' });
+                            assignStore.createIndex('teacherUsername', 'teacherUsername', { unique: false });
+                            assignStore.createIndex('classId', 'classId', { unique: false });
+                        }
+                        // Students: { admNo, name, classId, subjects: [subjectIds] }
+                        if (!db.objectStoreNames.contains('students')) {
+                            const studentStore = db.createObjectStore('students', { keyPath: 'admNo' });
+                            studentStore.createIndex('classId', 'classId', { unique: false });
+                        }
+                        // Submissions: { id(classId_subjectId_year_term), classId, subjectId, year, term, status, marks: {admNo: score} }
+                        if (!db.objectStoreNames.contains('submissions')) {
+                            const subStore = db.createObjectStore('submissions', { keyPath: 'id' });
+                            subStore.createIndex('classId', 'classId', { unique: false });
+                        }
+                    };
+
+                    request.onsuccess = (event) => {
+                        this.db = event.target.result;
+                        this.seedInitialData().then(resolve);
+                    };
+
+                    request.onerror = (event) => reject(event.target.error);
+                });
+            }
+
+            async seedInitialData() {
+                const admin = await this.get('users', 'admin');
+                if (!admin) {
+                    await this.put('users', { username: 'admin', password: 'password', role: ROLES.ADMIN, name: 'System Administrator' });
+                    
+                    // Seed defaults
+                    const defaultSubjects = ['English', 'Mathematics', 'Kiswahili', 'Integrated Science', 'Health Education', 'Pre-Technical', 'Social Studies', 'CRE', 'Agriculture', 'Creative Arts'];
+                    for (let sub of defaultSubjects) {
+                        await this.put('subjects', { id: this.generateId(), name: sub });
+                    }
+                    
+                    // Seed some test users
+                    await this.put('users', { username: 'teacher1', password: 'password', role: ROLES.SUBJECT_TEACHER, name: 'Mr. Otieno' });
+                    await this.put('users', { username: 'teacher2', password: 'password', role: ROLES.SUBJECT_TEACHER, name: 'Ms. Amina' });
+                    await this.put('users', { username: 'teacher3', password: 'password', role: ROLES.CLASS_TEACHER, name: 'Mrs. Wanjiku' });
+                }
+            }
+
+            generateId() { return crypto.randomUUID(); }
+
+            async put(storeName, data) {
+                return new Promise((resolve, reject) => {
+                    const tx = this.db.transaction(storeName, 'readwrite');
+                    const store = tx.objectStore(storeName);
+                    const req = store.put(data);
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
+            }
+
+            async get(storeName, key) {
+                return new Promise((resolve, reject) => {
+                    const tx = this.db.transaction(storeName, 'readonly');
+                    const store = tx.objectStore(storeName);
+                    const req = store.get(key);
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
+            }
+
+            async getAll(storeName) {
+                return new Promise((resolve, reject) => {
+                    const tx = this.db.transaction(storeName, 'readonly');
+                    const store = tx.objectStore(storeName);
+                    const req = store.getAll();
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
+            }
+
+            async getByIndex(storeName, indexName, key) {
+                return new Promise((resolve, reject) => {
+                    const tx = this.db.transaction(storeName, 'readonly');
+                    const store = tx.objectStore(storeName);
+                    const index = store.index(indexName);
+                    const req = index.getAll(key);
+                    req.onsuccess = () => resolve(req.result);
+                    req.onerror = () => reject(req.error);
+                });
+            }
+
+            async delete(storeName, key) {
+                return new Promise((resolve, reject) => {
+                    const tx = this.db.transaction(storeName, 'readwrite');
+                    const store = tx.objectStore(storeName);
+                    const req = store.delete(key);
+                    req.onsuccess = () => resolve();
+                    req.onerror = () => reject(req.error);
+                });
+            }
+        }
+
+        const db = new Database();
+
+        // ==========================================
+        // 3. UTILITIES
+        // ==========================================
+        const showToast = (message, type = 'info') => {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            toast.className = `toast ${type}`;
+            
+            let icon = 'fa-info-circle';
+            if(type === 'success') icon = 'fa-check-circle';
+            if(type === 'error') icon = 'fa-exclamation-circle';
+
+            toast.innerHTML = `<i class="fas ${icon}"></i> <span>${message}</span>`;
+            container.appendChild(toast);
+            setTimeout(() => {
+                toast.style.animation = 'slideIn 0.3s ease-out reverse forwards';
+                setTimeout(() => toast.remove(), 300);
+            }, 3000);
+        };
+
+        const getCBCLevel = (meanScore) => {
+            if (meanScore === null || isNaN(meanScore)) return null;
+            return CBC_THRESHOLDS.find(t => meanScore >= t.min) || CBC_THRESHOLDS[3];
+        };
+
+        // ==========================================
+        // 4. CORE APP LOGIC & ROUTING
+        // ==========================================
+        async function initApp() {
+            try {
+                await db.init();
+                const sessionUser = sessionStorage.getItem('cbc_user');
+                if (sessionUser) {
+                    AppState.user = JSON.parse(sessionUser);
+                    routeUser();
+                } else {
+                    renderLogin();
+                }
+            } catch (error) {
+                console.error("DB Init Error:", error);
+                document.getElementById('app').innerHTML = `<div class="p-10 text-red-500">Failed to initialize database. Please ensure you are not using private browsing mode.</div>`;
+            }
+        }
+
+        function routeUser() {
+            if (!AppState.user) return renderLogin();
+            switch (AppState.user.role) {
+                case ROLES.ADMIN: AppState.view = 'admin'; renderAdminDash(); break;
+                case ROLES.SUBJECT_TEACHER: AppState.view = 'subject_teacher'; renderSubjectDash(); break;
+                case ROLES.CLASS_TEACHER: AppState.view = 'class_teacher'; renderClassDash(); break;
+                default: renderLogin();
+            }
+        }
+
+        function logout() {
+            AppState.user = null;
+            sessionStorage.removeItem('cbc_user');
+            renderLogin();
+            showToast('Logged out successfully', 'success');
+        }
+
+        // Layout Wrapper
+        const renderLayout = (content, title) => {
+            return `
+                <nav class="bg-brand-900 text-white shadow-md z-10">
+                    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                        <div class="flex justify-between h-16">
+                            <div class="flex items-center">
+                                <i class="fas fa-graduation-cap text-2xl mr-3"></i>
+                                <span class="font-bold text-xl tracking-wide">CBC JSS Results</span>
+                            </div>
+                            <div class="flex items-center gap-4">
+                                <div class="text-sm text-brand-100 hidden sm:block">
+                                    <i class="fas fa-user-circle mr-1"></i> ${AppState.user.name} 
+                                    <span class="bg-brand-600 px-2 py-1 rounded text-xs ml-2 uppercase">${AppState.user.role.replace('_', ' ')}</span>
+                                </div>
+                                <button onclick="logout()" class="hover:bg-brand-800 p-2 rounded transition"><i class="fas fa-sign-out-alt"></i> Logout</button>
+                            </div>
+                        </div>
+                    </div>
+                </nav>
+                <div class="flex-1 overflow-auto bg-gray-50 p-4 sm:p-6 lg:p-8">
+                    <div class="max-w-7xl mx-auto fade-in">
+                        <div class="flex justify-between items-end mb-6">
+                            <h1 class="text-2xl font-bold text-gray-800 border-b-2 border-brand-500 pb-2 inline-block">${title}</h1>
+                            ${renderTermSelector()}
+                        </div>
+                        ${content}
+                    </div>
+                </div>
+            `;
+        };
+
+        const renderTermSelector = () => {
+            if(AppState.view === 'admin') return ''; // Admin doesn't need term selector generally
+            let options = TERMS.map(t => `<option value="${t}" ${AppState.term === t ? 'selected' : ''}>${t}</option>`).join('');
+            let yearOptions = [CURRENT_YEAR, parseInt(CURRENT_YEAR)-1, parseInt(CURRENT_YEAR)-2].map(y => `<option value="${y}" ${AppState.year == y ? 'selected' : ''}>${y}</option>`).join('');
+            
+            return `
+                <div class="flex gap-2 bg-white p-2 rounded shadow-sm border border-gray-200">
+                    <select id="globalYear" onchange="updateGlobalPeriod()" class="bg-transparent text-sm font-medium outline-none cursor-pointer">
+                        ${yearOptions}
+                    </select>
+                    <select id="globalTerm" onchange="updateGlobalPeriod()" class="bg-transparent text-sm font-medium outline-none cursor-pointer border-l pl-2 border-gray-300">
+                        ${options}
+                    </select>
+                </div>
+            `;
+        };
+
+        window.updateGlobalPeriod = () => {
+            AppState.year = document.getElementById('globalYear').value;
+            AppState.term = document.getElementById('globalTerm').value;
+            routeUser(); // Re-render current view with new period
+        };
+
+        // ==========================================
+        // 5. LOGIN VIEW
+        // ==========================================
+        function renderLogin() {
+            const html = `
+                <div class="flex items-center justify-center h-full bg-gradient-to-br from-brand-900 to-brand-600">
+                    <div class="bg-white p-8 rounded-xl shadow-2xl w-full max-w-md fade-in">
+                        <div class="text-center mb-8">
+                            <div class="inline-flex items-center justify-center w-16 h-16 rounded-full bg-brand-100 text-brand-600 mb-4">
+                                <i class="fas fa-school text-3xl"></i>
+                            </div>
+                            <h2 class="text-2xl font-bold text-gray-800">System Login</h2>
+                            <p class="text-gray-500 text-sm mt-1">CBC JSS Results Management</p>
+                        </div>
+                        
+                        <div class="bg-blue-50 border-l-4 border-blue-500 p-4 mb-6 rounded text-sm text-blue-700">
+                            <strong>Demo Credentials:</strong><br>
+                            Admin: admin / password<br>
+                            Subject Teacher: teacher1 / password<br>
+                            Class Teacher: teacher3 / password
+                        </div>
+
+                        <form id="loginForm" onsubmit="handleLogin(event)">
+                            <div class="mb-5">
+                                <label class="block text-gray-700 text-sm font-bold mb-2">Username</label>
+                                <div class="relative">
+                                    <i class="fas fa-user absolute left-3 top-3 text-gray-400"></i>
+                                    <input type="text" id="username" class="w-full pl-10 pr-3 py-2 border border-gray-300 rounded focus:outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500" required>
+                                </div>
+                            </div>
+                            <div class="mb-6">
+                                <label class="block text-gray-700 text-sm font-bold mb-2">Password</label>
+                                <div class="relative">
+                                    <i class="fas fa-lock absolute left-3 top-3 text-gray-400"></i>
+                                    <input type="password" id="password" class="w-full pl-10 pr-3 py-2 border border-gray-300 rounded focus:outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500" required>
+                                </div>
+                            </div>
+                            <button type="submit" class="w-full bg-brand-600 hover:bg-brand-700 text-white font-bold py-2.5 px-4 rounded transition duration-200">
+                                Sign In
+                            </button>
+                        </form>
+                    </div>
+                </div>
+            `;
+            document.getElementById('app').innerHTML = html;
+        }
+
+        async function handleLogin(e) {
+            e.preventDefault();
+            const u = document.getElementById('username').value.trim();
+            const p = document.getElementById('password').value;
+            
+            const user = await db.get('users', u);
+            if (user && user.password === p) {
+                AppState.user = user;
+                sessionStorage.setItem('cbc_user', JSON.stringify(user));
+                showToast(`Welcome back, ${user.name}`, 'success');
+                routeUser();
+            } else {
+                showToast('Invalid credentials', 'error');
+            }
+        }
+
+        // ==========================================
+        // 6. ADMIN DASHBOARD
+        // ==========================================
+        async function renderAdminDash() {
+            const [users, classes, subjects, students] = await Promise.all([
+                db.getAll('users'), db.getAll('classes'), db.getAll('subjects'), db.getAll('students')
+            ]);
+
+            const teachers = users.filter(u => u.role !== ROLES.ADMIN);
+            const classTeachers = users.filter(u => u.role === ROLES.CLASS_TEACHER);
+
+            const content = `
+                <!-- Stats Grid -->
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-4 mb-8">
+                    ${statCard('Total Students', students.length, 'fa-users', 'bg-blue-500')}
+                    ${statCard('Total Classes', classes.length, 'fa-chalkboard', 'bg-purple-500')}
+                    ${statCard('Total Subjects', subjects.length, 'fa-book', 'bg-orange-500')}
+                    ${statCard('Total Teachers', teachers.length, 'fa-chalkboard-teacher', 'bg-green-500')}
+                </div>
+
+                <!-- Admin Controls Tabs -->
+                <div class="bg-white rounded-lg shadow overflow-hidden">
+                    <div class="border-b border-gray-200 bg-gray-50 flex overflow-x-auto">
+                        <button onclick="switchAdminTab('classes')" class="admin-tab active px-6 py-3 font-medium text-brand-600 border-b-2 border-brand-600" id="tab-classes">Manage Classes</button>
+                        <button onclick="switchAdminTab('users')" class="admin-tab px-6 py-3 font-medium text-gray-500 hover:text-gray-700" id="tab-users">Manage Staff</button>
+                        <button onclick="switchAdminTab('assignments')" class="admin-tab px-6 py-3 font-medium text-gray-500 hover:text-gray-700" id="tab-assignments">Subject Assignments</button>
+                        <button onclick="switchAdminTab('students')" class="admin-tab px-6 py-3 font-medium text-gray-500 hover:text-gray-700" id="tab-students">Admit Students</button>
+                    </div>
+
+                    <div class="p-6">
+                        <!-- Classes Tab -->
+                        <div id="content-classes" class="admin-content">
+                            <div class="flex justify-between mb-4">
+                                <h3 class="text-lg font-semibold">Classes List</h3>
+                                <button onclick="toggleModal('modal-class')" class="bg-brand-600 text-white px-3 py-1 rounded text-sm hover:bg-brand-700"><i class="fas fa-plus"></i> Add Class</button>
+                            </div>
+                            <div class="overflow-x-auto">
+                                <table class="min-w-full bg-white border border-gray-200 rounded">
+                                    <thead class="bg-gray-100"><tr class="text-left text-sm text-gray-600">
+                                        <th class="py-2 px-4 border-b">Class Name</th><th class="py-2 px-4 border-b">Class Teacher</th><th class="py-2 px-4 border-b">Students</th><th class="py-2 px-4 border-b">Actions</th>
+                                    </tr></thead>
+                                    <tbody>
+                                        ${classes.map(c => `
+                                            <tr class="border-b text-sm">
+                                                <td class="py-2 px-4 font-medium">${c.name}</td>
+                                                <td class="py-2 px-4">${users.find(u => u.username === c.classTeacherUsername)?.name || '<span class="text-red-500 text-xs">Unassigned</span>'}</td>
+                                                <td class="py-2 px-4">${students.filter(s => s.classId === c.id).length}</td>
+                                                <td class="py-2 px-4">
+                                                    <button onclick="deleteEntity('classes', '${c.id}')" class="text-red-500 hover:text-red-700"><i class="fas fa-trash"></i></button>
+                                                </td>
+                                            </tr>
+                                        `).join('') || '<tr><td colspan="4" class="text-center py-4 text-gray-500">No classes found</td></tr>'}
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+
+                        <!-- Staff Tab -->
+                        <div id="content-users" class="admin-content hidden">
+                            <div class="flex justify-between mb-4">
+                                <h3 class="text-lg font-semibold">Staff List</h3>
+                                <button onclick="toggleModal('modal-user')" class="bg-brand-600 text-white px-3 py-1 rounded text-sm hover:bg-brand-700"><i class="fas fa-user-plus"></i> Add Staff</button>
+                            </div>
+                            <table class="min-w-full bg-white border border-gray-200 rounded">
+                                <thead class="bg-gray-100"><tr class="text-left text-sm text-gray-600">
+                                    <th class="py-2 px-4 border-b">Name</th><th class="py-2 px-4 border-b">Username</th><th class="py-2 px-4 border-b">Role</th><th class="py-2 px-4 border-b">Actions</th>
+                                </tr></thead>
+                                <tbody>
+                                    ${teachers.map(t => `
+                                        <tr class="border-b text-sm">
+                                            <td class="py-2 px-4">${t.name}</td>
+                                            <td class="py-2 px-4">${t.username}</td>
+                                            <td class="py-2 px-4"><span class="px-2 py-1 bg-gray-100 rounded text-xs">${t.role.replace('_', ' ')}</span></td>
+                                            <td class="py-2 px-4">
+                                                 <button onclick="deleteEntity('users', '${t.username}')" class="text-red-500 hover:text-red-700"><i class="fas fa-trash"></i></button>
+                                            </td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <!-- Assignments Tab -->
+                        <div id="content-assignments" class="admin-content hidden">
+                            <div class="flex justify-between mb-4">
+                                <h3 class="text-lg font-semibold">Subject Teachers Allocation</h3>
+                                <button onclick="toggleModal('modal-assignment')" class="bg-brand-600 text-white px-3 py-1 rounded text-sm hover:bg-brand-700"><i class="fas fa-link"></i> New Assignment</button>
+                            </div>
+                            <div id="assignments-table-container">Loading assignments...</div>
+                        </div>
+
+                        <!-- Students Tab -->
+                        <div id="content-students" class="admin-content hidden">
+                            <div class="flex justify-between mb-4">
+                                <h3 class="text-lg font-semibold">Student Admission</h3>
+                                <div class="flex gap-2">
+                                    <button onclick="document.getElementById('excelUpload').click()" class="bg-green-600 text-white px-3 py-1 rounded text-sm hover:bg-green-700"><i class="fas fa-file-excel"></i> Bulk Upload</button>
+                                    <input type="file" id="excelUpload" accept=".xlsx, .xls" class="hidden" onchange="handleExcelUpload(event)">
+                                    <button onclick="toggleModal('modal-student')" class="bg-brand-600 text-white px-3 py-1 rounded text-sm hover:bg-brand-700"><i class="fas fa-user-graduate"></i> Add Single</button>
+                                </div>
+                            </div>
+                            
+                            <div class="mb-4">
+                                <select id="studentClassFilter" onchange="renderStudentsTable()" class="border p-2 rounded text-sm w-full md:w-1/3">
+                                    <option value="all">All Classes</option>
+                                    ${classes.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div id="students-table-container" class="max-h-96 overflow-y-auto"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- MODALS -->
+                ${renderAdminModals(classes, subjects, classTeachers, teachers)}
+            `;
+
+            document.getElementById('app').innerHTML = renderLayout(content, 'Administrator Dashboard');
+            
+            // Post-render actions
+            loadAssignmentsTable();
+            renderStudentsTable();
+        }
+
+        const statCard = (title, count, icon, color) => `
+            <div class="bg-white p-6 rounded-lg shadow-sm border border-gray-100 flex items-center">
+                <div class="p-3 rounded-full ${color} text-white mr-4"><i class="fas ${icon} text-xl w-6 text-center"></i></div>
+                <div>
+                    <p class="text-gray-500 text-sm font-medium uppercase tracking-wide">${title}</p>
+                    <p class="text-2xl font-bold text-gray-800">${count}</p>
+                </div>
+            </div>
+        `;
+
+        window.switchAdminTab = (tabId) => {
+            document.querySelectorAll('.admin-content').forEach(el => el.classList.add('hidden'));
+            document.querySelectorAll('.admin-tab').forEach(el => {
+                el.classList.remove('active', 'text-brand-600', 'border-b-2', 'border-brand-600');
+                el.classList.add('text-gray-500');
+            });
+            document.getElementById(`content-${tabId}`).classList.remove('hidden');
+            const activeTab = document.getElementById(`tab-${tabId}`);
+            activeTab.classList.remove('text-gray-500');
+            activeTab.classList.add('active', 'text-brand-600', 'border-b-2', 'border-brand-600');
+        };
+
+        const renderAdminModals = (classes, subjects, classTeachers, allTeachers) => {
+            return `
+                <!-- Class Modal -->
+                <div id="modal-class" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center z-50">
+                    <div class="bg-white rounded-lg p-6 w-96 shadow-xl">
+                        <h3 class="text-lg font-bold mb-4">Add New Class</h3>
+                        <form onsubmit="handleFormSubmit(event, 'class')">
+                            <input type="text" id="className" placeholder="Class Name (e.g., JSS1A)" class="w-full border p-2 mb-3 rounded" required>
+                            <select id="classTeacher" class="w-full border p-2 mb-4 rounded" required>
+                                <option value="">Select Class Teacher...</option>
+                                ${classTeachers.map(t => `<option value="${t.username}">${t.name}</option>`).join('')}
+                            </select>
+                            <div class="flex justify-end gap-2">
+                                <button type="button" onclick="toggleModal('modal-class')" class="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded">Cancel</button>
+                                <button type="submit" class="px-4 py-2 bg-brand-600 text-white rounded hover:bg-brand-700">Save</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- User Modal -->
+                <div id="modal-user" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center z-50">
+                    <div class="bg-white rounded-lg p-6 w-96 shadow-xl">
+                        <h3 class="text-lg font-bold mb-4">Add Staff Member</h3>
+                        <form onsubmit="handleFormSubmit(event, 'user')">
+                            <input type="text" id="uName" placeholder="Full Name" class="w-full border p-2 mb-3 rounded" required>
+                            <input type="text" id="uUsername" placeholder="Username" class="w-full border p-2 mb-3 rounded" required>
+                            <input type="password" id="uPassword" placeholder="Password" class="w-full border p-2 mb-3 rounded" required>
+                            <select id="uRole" class="w-full border p-2 mb-4 rounded" required>
+                                <option value="${ROLES.SUBJECT_TEACHER}">Subject Teacher</option>
+                                <option value="${ROLES.CLASS_TEACHER}">Class Teacher</option>
+                            </select>
+                            <div class="flex justify-end gap-2">
+                                <button type="button" onclick="toggleModal('modal-user')" class="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded">Cancel</button>
+                                <button type="submit" class="px-4 py-2 bg-brand-600 text-white rounded hover:bg-brand-700">Save</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- Assignment Modal -->
+                <div id="modal-assignment" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center z-50">
+                    <div class="bg-white rounded-lg p-6 w-96 shadow-xl">
+                        <h3 class="text-lg font-bold mb-4">Assign Subject Teacher</h3>
+                        <form onsubmit="handleFormSubmit(event, 'assignment')">
+                            <select id="aTeacher" class="w-full border p-2 mb-3 rounded" required>
+                                <option value="">Select Teacher...</option>
+                                ${allTeachers.map(t => `<option value="${t.username}">${t.name}</option>`).join('')}
+                            </select>
+                            <select id="aClass" class="w-full border p-2 mb-3 rounded" required>
+                                <option value="">Select Class...</option>
+                                ${classes.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}
+                            </select>
+                            <select id="aSubject" class="w-full border p-2 mb-4 rounded" required>
+                                <option value="">Select Subject...</option>
+                                ${subjects.map(s => `<option value="${s.id}">${s.name}</option>`).join('')}
+                            </select>
+                            <div class="flex justify-end gap-2">
+                                <button type="button" onclick="toggleModal('modal-assignment')" class="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded">Cancel</button>
+                                <button type="submit" class="px-4 py-2 bg-brand-600 text-white rounded hover:bg-brand-700">Save</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+
+                <!-- Student Modal -->
+                <div id="modal-student" class="fixed inset-0 bg-black bg-opacity-50 hidden flex items-center justify-center z-50">
+                    <div class="bg-white rounded-lg p-6 w-96 shadow-xl">
+                        <h3 class="text-lg font-bold mb-4">Admit Student</h3>
+                        <form onsubmit="handleFormSubmit(event, 'student')">
+                            <input type="text" id="sAdm" placeholder="Admission Number" class="w-full border p-2 mb-3 rounded" required>
+                            <input type="text" id="sName" placeholder="Student Full Name" class="w-full border p-2 mb-3 rounded" required>
+                            <select id="sClass" class="w-full border p-2 mb-4 rounded" required>
+                                <option value="">Assign to Class...</option>
+                                ${classes.map(c => `<option value="${c.id}">${c.name}</option>`).join('')}
+                            </select>
+                            <p class="text-xs text-gray-500 mb-2 border-t pt-2">Student will automatically be enrolled in all subjects assigned to this class.</p>
+                            <div class="flex justify-end gap-2">
+                                <button type="button" onclick="toggleModal('modal-student')" class="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded">Cancel</button>
+                                <button type="submit" class="px-4 py-2 bg-brand-600 text-white rounded hover:bg-brand-700">Save</button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            `;
+        };
+
+        window.toggleModal = (id) => {
+            const el = document.getElementById(id);
+            el.classList.toggle('hidden');
+        };
+
+        window.handleFormSubmit = async (e, type) => {
+            e.preventDefault();
+            try {
+                if (type === 'class') {
+                    const data = { id: db.generateId(), name: document.getElementById('className').value, classTeacherUsername: document.getElementById('classTeacher').value };
+                    await db.put('classes', data);
+                    showToast('Class added successfully', 'success');
+                } else if (type === 'user') {
+                    const u = document.getElementById('uUsername').value;
+                    if(await db.get('users', u)) return showToast('Username exists', 'error');
+                    const data = { username: u, name: document.getElementById('uName').value, password: document.getElementById('uPassword').value, role: document.getElementById('uRole').value };
+                    await db.put('users', data);
+                    showToast('User added successfully', 'success');
+                } else if (type === 'assignment') {
+                    const classId = document.getElementById('aClass').value;
+                    const subjectId = document.getElementById('aSubject').value;
+                    const id = `${classId}_${subjectId}`; // Composite key to prevent duplicates
+                    const data = { id, classId, subjectId, teacherUsername: document.getElementById('aTeacher').value };
+                    await db.put('assignments', data);
+                    showToast('Assignment saved', 'success');
+                } else if (type === 'student') {
+                    const adm = document.getElementById('sAdm').value;
+                    if(await db.get('students', adm)) return showToast('Admission Number exists', 'error');
+                    const classId = document.getElementById('sClass').value;
+                    // Find subjects taught in this class to enroll automatically
+                    const assignments = await db.getByIndex('assignments', 'classId', classId);
+                    const subjectIds = assignments.map(a => a.subjectId);
+                    
+                    const data = { admNo: adm, name: document.getElementById('sName').value, classId: classId, subjects: subjectIds };
+                    await db.put('students', data);
+                    showToast('Student admitted', 'success');
+                }
+                toggleModal(`modal-${type}`);
+                routeUser(); // Refresh dashboard
+            } catch (err) {
+                showToast('An error occurred', 'error');
+                console.error(err);
+            }
+        };
+
+        window.deleteEntity = async (store, key) => {
+            if(confirm('Are you sure you want to delete this item?')) {
+                await db.delete(store, key);
+                showToast('Deleted successfully', 'success');
+                routeUser();
+            }
+        };
+
+        async function loadAssignmentsTable() {
+            const [assignments, classes, subjects, users] = await Promise.all([
+                db.getAll('assignments'), db.getAll('classes'), db.getAll('subjects'), db.getAll('users')
+            ]);
+            
+            let html = `
+                <table class="min-w-full bg-white border border-gray-200 rounded">
+                    <thead class="bg-gray-100"><tr class="text-left text-sm text-gray-600">
+                        <th class="py-2 px-4 border-b">Class</th><th class="py-2 px-4 border-b">Subject</th><th class="py-2 px-4 border-b">Teacher</th><th class="py-2 px-4 border-b">Action</th>
+                    </tr></thead><tbody>
+            `;
+            if(assignments.length === 0) html += `<tr><td colspan="4" class="text-center py-4 text-gray-500">No assignments created yet</td></tr>`;
+            
+            assignments.forEach(a => {
+                const cls = classes.find(c => c.id === a.classId)?.name || 'Unknown';
+                const sub = subjects.find(s => s.id === a.subjectId)?.name || 'Unknown';
+                const teacher = users.find(u => u.username === a.teacherUsername)?.name || 'Unknown';
+                html += `
+                    <tr class="border-b text-sm">
+                        <td class="py-2 px-4">${cls}</td><td class="py-2 px-4">${sub}</td><td class="py-2 px-4 font-medium text-brand-700">${teacher}</td>
+                        <td class="py-2 px-4"><button onclick="deleteEntity('assignments', '${a.id}')" class="text-red-500"><i class="fas fa-times"></i></button></td>
+                    </tr>
+                `;
+            });
+            html += `</tbody></table>`;
+            document.getElementById('assignments-table-container').innerHTML = html;
+        }
+
+        window.renderStudentsTable = async () => {
+            const filterClassId = document.getElementById('studentClassFilter').value;
+            let students = await db.getAll('students');
+            const classes = await db.getAll('classes');
+
+            if (filterClassId !== 'all') {
+                students = students.filter(s => s.classId === filterClassId);
+            }
+
+            let html = `
+                <table class="min-w-full bg-white border border-gray-200 rounded sticky top-0">
+                    <thead class="bg-gray-100 sticky top-0"><tr class="text-left text-sm text-gray-600">
+                        <th class="py-2 px-4 border-b">Adm No</th><th class="py-2 px-4 border-b">Name</th><th class="py-2 px-4 border-b">Class</th><th class="py-2 px-4 border-b">Action</th>
+                    </tr></thead><tbody>
+            `;
+            students.forEach(s => {
+                const cls = classes.find(c => c.id === s.classId)?.name || 'Unknown';
+                html += `
+                    <tr class="border-b text-sm hover:bg-gray-50">
+                        <td class="py-2 px-4 font-mono text-xs">${s.admNo}</td><td class="py-2 px-4">${s.name}</td><td class="py-2 px-4">${cls}</td>
+                        <td class="py-2 px-4"><button onclick="deleteEntity('students', '${s.admNo}')" class="text-red-500"><i class="fas fa-trash"></i></button></td>
+                    </tr>
+                `;
+            });
+            html += `</tbody></table>`;
+            document.getElementById('students-table-container').innerHTML = html;
+        }
+
+        window.handleExcelUpload = async (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = async (evt) => {
+                try {
+                    const bstr = evt.target.result;
+                    const wb = XLSX.read(bstr, { type: 'binary' });
+                    const wsname = wb.SheetNames[0];
+                    const ws = wb.Sheets[wsname];
+                    const data = XLSX.utils.sheet_to_json(ws);
+                    
+                    let count = 0;
+                    const classes = await db.getAll('classes');
+                    
+                    for (let row of data) {
+                        if (row.AdmNo && row.Name && row.Class) {
+                            const cls = classes.find(c => c.name.trim().toLowerCase() === row.Class.toString().trim().toLowerCase());
+                            if(cls) {
+                                const exists = await db.get('students', row.AdmNo.toString());
+                                if(!exists) {
+                                    const assignments = await db.getByIndex('assignments', 'classId', cls.id);
+                                    const subjectIds = assignments.map(a => a.subjectId);
+                                    await db.put('students', { admNo: row.AdmNo.toString(), name: row.Name, classId: cls.id, subjects: subjectIds });
+                                    count++;
+                                }
+                            }
+                        }
+                    }
+                    showToast(`Successfully uploaded ${count} students.`, 'success');
+                    routeUser();
+                } catch(err) {
+                    showToast('Error parsing Excel. Ensure headers are AdmNo, Name, Class', 'error');
+                }
+            };
+            reader.readAsBinaryString(file);
+        };
+
+        // ==========================================
+        // 7. SUBJECT TEACHER DASHBOARD
+        // ==========================================
+        async function renderSubjectDash() {
+            // Get assignments for this teacher
+            const assignments = await db.getByIndex('assignments', 'teacherUsername', AppState.user.username);
+            
+            if (assignments.length === 0) {
+                document.getElementById('app').innerHTML = renderLayout(
+                    `<div class="bg-white p-10 text-center rounded-lg shadow"><i class="fas fa-folder-open text-4xl text-gray-300 mb-4"></i><p class="text-gray-500 text-lg">You have no subjects assigned.</p></div>`,
+                    'Subject Teacher Dashboard'
+                );
+                return;
+            }
+
+            const classes = await db.getAll('classes');
+            const subjects = await db.getAll('subjects');
+
+            // Build selection list
+            let selectorHtml = `<div class="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">`;
+            assignments.forEach(a => {
+                const cls = classes.find(c => c.id === a.classId)?.name;
+                const sub = subjects.find(s => s.id === a.subjectId)?.name;
+                const subId = `${a.classId}_${a.subjectId}`; // identifier for UI logic
+                selectorHtml += `
+                    <div onclick="loadMarksEntry('${a.classId}', '${a.subjectId}', '${cls}', '${sub}')" 
+                         class="bg-white p-4 rounded shadow-sm border-l-4 border-brand-500 cursor-pointer hover:shadow-md transition">
+                        <p class="font-bold text-gray-800">${sub}</p>
+                        <p class="text-sm text-gray-500"><i class="fas fa-users mr-1"></i> ${cls}</p>
+                    </div>
+                `;
+            });
+            selectorHtml += `</div>`;
+
+            const content = `
+                <div class="mb-4">
+                    <p class="text-gray-600">Select a class and subject to enter marks for <strong>${AppState.year} - ${AppState.term}</strong></p>
+                </div>
+                ${selectorHtml}
+                <div id="marks-entry-container" class="bg-white rounded-lg shadow-sm border border-gray-200 hidden p-6"></div>
+            `;
+
+            document.getElementById('app').innerHTML = renderLayout(content, 'Subject Teacher Dashboard');
+        }
+
+        window.loadMarksEntry = async (classId, subjectId, className, subjectName) => {
+            const container = document.getElementById('marks-entry-container');
+            container.innerHTML = `<div class="text-center py-10"><span class="loader"></span></div>`;
+            container.classList.remove('hidden');
+
+            const subId = `${classId}_${subjectId}_${AppState.year}_${AppState.term}`;
+            let submission = await db.get('submissions', subId);
+            
+            // Get students for this class
+            let students = await db.getByIndex('students', 'classId', classId);
+            // Filter only students who take this subject
+            students = students.filter(s => s.subjects && s.subjects.includes(subjectId));
+
+            if(students.length === 0) {
+                container.innerHTML = `<p class="text-gray-500">No students enrolled in this class/subject.</p>`;
+                return;
+            }
+
+            // Initialize marks object if new
+            const marksData = submission ? submission.marks : {};
+            const isSubmitted = submission ? submission.status === 'Submitted' : false;
+
+            let html = `
+                <div class="flex justify-between items-center mb-4 pb-2 border-b">
+                    <h3 class="text-xl font-bold text-gray-800">${subjectName} - ${className}</h3>
+                    <div>
+                        <span class="px-3 py-1 rounded text-sm font-medium ${isSubmitted ? 'bg-green-100 text-green-800' : 'bg-yellow-100 text-yellow-800'}">
+                            Status: ${isSubmitted ? 'Submitted' : 'Draft'}
+                        </span>
+                    </div>
+                </div>
+                
+                <form id="marksForm" onsubmit="saveMarks(event, '${classId}', '${subjectId}', false)">
+                    <div class="overflow-x-auto max-h-[60vh]">
+                        <table class="min-w-full text-sm text-left">
+                            <thead class="bg-gray-50 sticky top-0 shadow-sm text-gray-700">
+                                <tr>
+                                    <th class="py-3 px-4 w-24">Adm No</th>
+                                    <th class="py-3 px-4">Student Name</th>
+                                    <th class="py-3 px-4 w-32">Score (0-100)</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${students.map(s => `
+                                    <tr class="border-b hover:bg-gray-50">
+                                        <td class="py-2 px-4 font-mono text-gray-500">${s.admNo}</td>
+                                        <td class="py-2 px-4 font-medium">${s.name}</td>
+                                        <td class="py-2 px-4">
+                                            <input type="number" min="0" max="100" name="mark_${s.admNo}" 
+                                                value="${marksData[s.admNo] !== undefined ? marksData[s.admNo] : ''}" 
+                                                class="w-20 border rounded px-2 py-1 text-center focus:ring-2 focus:ring-brand-500 outline-none ${isSubmitted ? 'bg-gray-100' : ''}"
+                                                ${isSubmitted ? 'disabled' : 'required'}>
+                                        </td>
+                                    </tr>
+                                `).join('')}
+                            </tbody>
+                        </table>
+                    </div>
+                    
+                    <div class="mt-6 flex justify-end gap-3 bg-gray-50 p-4 rounded border">
+                        ${isSubmitted ? 
+                            `<p class="text-sm text-green-600 flex-1 flex items-center"><i class="fas fa-check-circle mr-2"></i> Marks have been submitted and locked. Contact admin to unlock.</p>` : 
+                            `
+                            <button type="submit" class="bg-gray-200 text-gray-800 px-6 py-2 rounded font-medium hover:bg-gray-300 transition">Save Draft</button>
+                            <button type="button" onclick="saveMarks(event, '${classId}', '${subjectId}', true)" class="bg-brand-600 text-white px-6 py-2 rounded font-medium hover:bg-brand-700 transition shadow-sm">Submit to Class Teacher</button>
+                            `
+                        }
+                    </div>
+                </form>
+            `;
+            container.innerHTML = html;
+        };
+
+        window.saveMarks = async (e, classId, subjectId, isSubmitAction) => {
+            if(e) e.preventDefault();
+            const form = document.getElementById('marksForm');
+            const formData = new FormData(form);
+            let marks = {};
+            let allFilled = true;
+
+            for (let [key, value] of formData.entries()) {
+                if (key.startsWith('mark_')) {
+                    const admNo = key.replace('mark_', '');
+                    if (value === '') {
+                        allFilled = false;
+                    } else {
+                        marks[admNo] = parseInt(value);
+                    }
+                }
+            }
+
+            if (isSubmitAction && !allFilled) {
+                return showToast('Cannot submit. All students must have a score.', 'error');
+            }
+
+            if (isSubmitAction && !confirm('Are you sure you want to SUBMIT? This will lock the marks.')) {
+                return;
+            }
+
+            const subId = `${classId}_${subjectId}_${AppState.year}_${AppState.term}`;
+            const status = isSubmitAction ? 'Submitted' : 'Draft';
+            
+            const data = {
+                id: subId,
+                classId,
+                subjectId,
+                year: AppState.year,
+                term: AppState.term,
+                status,
+                marks
+            };
+
+            await db.put('submissions', data);
+            showToast(`Marks ${isSubmitAction ? 'submitted' : 'saved as draft'} successfully`, 'success');
+            
+            // Re-render UI
+            const className = document.querySelector('h3').innerText.split(' - ')[1];
+            const subName = document.querySelector('h3').innerText.split(' - ')[0];
+            loadMarksEntry(classId, subjectId, className, subName);
+        };
+
+
+        // ==========================================
+        // 8. CLASS TEACHER DASHBOARD
+        // ==========================================
+        async function renderClassDash() {
+            // Find class where this user is class teacher
+            const classes = await db.getAll('classes');
+            const myClass = classes.find(c => c.classTeacherUsername === AppState.user.username);
+
+            if (!myClass) {
+                document.getElementById('app').innerHTML = renderLayout(
+                    `<div class="bg-white p-10 text-center rounded"><p class="text-red-500">You are not assigned as a Class Teacher to any class.</p></div>`,
+                    'Class Teacher Dashboard'
+                );
+                return;
+            }
+
+            // Fetch necessary data
+            const [assignments, subjects, users, students, submissions] = await Promise.all([
+                db.getByIndex('assignments', 'classId', myClass.id),
+                db.getAll('subjects'),
+                db.getAll('users'),
+                db.getByIndex('students', 'classId', myClass.id),
+                db.getByIndex('submissions', 'classId', myClass.id)
+            ]);
+
+            // Filter submissions for current year/term
+            const currentSubmissions = submissions.filter(s => s.year === AppState.year && s.term === AppState.term);
+
+            // Determine if ready for analysis
+            let allSubmitted = true;
+            let expectedSubjects = assignments.length;
+            let submittedCount = 0;
+
+            const submissionStatusHtml = assignments.map(a => {
+                const sub = subjects.find(s => s.id === a.subjectId)?.name;
+                const teacher = users.find(u => u.username === a.teacherUsername)?.name;
+                const subRecord = currentSubmissions.find(s => s.subjectId === a.subjectId);
+                
+                let statusBadge = `<span class="px-2 py-1 bg-gray-100 text-gray-500 rounded text-xs">Awaiting Entry</span>`;
+                if (subRecord) {
+                    if (subRecord.status === 'Submitted') {
+                        statusBadge = `<span class="px-2 py-1 bg-green-100 text-green-700 rounded text-xs font-bold">Submitted</span>`;
+                        submittedCount++;
+                    } else {
+                        statusBadge = `<span class="px-2 py-1 bg-yellow-100 text-yellow-700 rounded text-xs font-bold">Draft / Pending</span>`;
+                        allSubmitted = false;
+                    }
+                } else {
+                    allSubmitted = false;
+                }
+
+                return `
+                    <div class="flex justify-between items-center p-3 border-b border-gray-100 hover:bg-gray-50">
+                        <div>
+                            <p class="font-medium text-gray-800 text-sm">${sub}</p>
+                            <p class="text-xs text-gray-500">${teacher}</p>
+                        </div>
+                        ${statusBadge}
+                    </div>
+                `;
+            }).join('');
+
+            // If ready, compute results
+            let analysisHtml = '';
+            if (expectedSubjects === 0) {
+                analysisHtml = `<div class="p-6 text-center text-gray-500">No subjects assigned to this class yet.</div>`;
+            } else if (!allSubmitted) {
+                analysisHtml = `
+                    <div class="p-8 text-center bg-yellow-50 rounded-lg border border-yellow-200">
+                        <i class="fas fa-lock text-4xl text-yellow-400 mb-3"></i>
+                        <h3 class="text-lg font-bold text-yellow-800">Analysis Locked</h3>
+                        <p class="text-yellow-700 mt-2">Cannot analyze results. Waiting for all subject teachers to submit marks for ${AppState.term}.</p>
+                        <p class="text-sm text-yellow-600 mt-1 font-mono">${submittedCount} / ${expectedSubjects} Subjects Submitted</p>
+                    </div>
+                `;
+            } else {
+                // Perform Analysis
+                const analysisData = performCBCAnalysis(students, currentSubmissions, assignments, subjects);
+                window.currentAnalysisData = analysisData; // Store for PDF/Charts
+                
+                analysisHtml = renderAnalysisResults(analysisData, myClass.name);
+            }
+
+            const content = `
+                <div class="grid grid-cols-1 lg:grid-cols-4 gap-6">
+                    
+                    <!-- Left Column: Class Info & Submission Status -->
+                    <div class="lg:col-span-1 space-y-6">
+                        <div class="bg-brand-600 text-white p-5 rounded-xl shadow-md">
+                            <h2 class="text-2xl font-bold mb-1">${myClass.name}</h2>
+                            <p class="text-brand-100 text-sm"><i class="fas fa-users"></i> ${students.length} Students</p>
+                            <p class="text-brand-100 text-sm mt-2"><i class="fas fa-calendar-alt"></i> ${AppState.term}, ${AppState.year}</p>
+                        </div>
+
+                        <div class="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden">
+                            <div class="bg-gray-50 px-4 py-3 border-b font-bold text-gray-700 flex justify-between">
+                                <span>Subject Status</span>
+                                <span class="text-xs bg-gray-200 px-2 py-1 rounded-full">${submittedCount}/${expectedSubjects}</span>
+                            </div>
+                            <div class="divide-y max-h-96 overflow-y-auto">
+                                ${submissionStatusHtml}
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Right Column: Analysis View -->
+                    <div class="lg:col-span-3">
+                        <div class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 min-h-[500px]">
+                            ${analysisHtml}
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            document.getElementById('app').innerHTML = renderLayout(content, 'Class Teacher Dashboard');
+            
+            if (allSubmitted && expectedSubjects > 0) {
+                setTimeout(() => renderCharts(window.currentAnalysisData), 100);
+            }
+        }
+
+        function performCBCAnalysis(students, submissions, assignments, allSubjects) {
+            let results = [];
+            let subjectAverages = {};
+            let cbcCounts = { EE: 0, ME: 0, AE: 0, BE: 0 };
+
+            // Initialize subject averages accumulator
+            assignments.forEach(a => subjectAverages[a.subjectId] = { sum: 0, count: 0, name: allSubjects.find(s=>s.id===a.subjectId)?.name });
+
+            students.forEach(student => {
+                let total = 0;
+                let count = 0;
+                let studentMarks = {};
+
+                submissions.forEach(sub => {
+                    const mark = sub.marks[student.admNo];
+                    if (mark !== undefined) {
+                        studentMarks[sub.subjectId] = mark;
+                        total += mark;
+                        count++;
+                        
+                        if(subjectAverages[sub.subjectId]) {
+                            subjectAverages[sub.subjectId].sum += mark;
+                            subjectAverages[sub.subjectId].count++;
+                        }
+                    }
+                });
+
+                const mean = count > 0 ? (total / count).toFixed(2) : 0;
+                const cbc = getCBCLevel(mean);
+                if(cbc) cbcCounts[cbc.code]++;
+
+                results.push({
+                    admNo: student.admNo,
+                    name: student.name,
+                    marks: studentMarks,
+                    total,
+                    mean: parseFloat(mean),
+                    cbc
+                });
+            });
+
+            // Sort by mean descending
+            results.sort((a, b) => b.mean - a.mean);
+            
+            // Finalize subject averages
+            for(let key in subjectAverages) {
+                subjectAverages[key].avg = subjectAverages[key].count > 0 ? (subjectAverages[key].sum / subjectAverages[key].count).toFixed(1) : 0;
+            }
+
+            return { results, subjectAverages, cbcCounts, subjects: Object.values(subjectAverages).map(s=>s.name) };
+        }
+
+        function renderAnalysisResults(data, className) {
+            const { results, cbcCounts } = data;
+            const top3 = results.slice(0, 3);
+            const classMean = results.length > 0 ? (results.reduce((sum, r) => sum + r.mean, 0) / results.length).toFixed(2) : 0;
+            const overallCbc = getCBCLevel(classMean);
+
+            return `
+                <!-- Summary Header -->
+                <div class="flex flex-wrap justify-between items-center mb-6 gap-4">
+                    <h2 class="text-xl font-bold text-gray-800">Results Analysis</h2>
+                    <div class="flex gap-2">
+                        <button onclick="generateClassPDF('${className}')" class="bg-red-500 text-white px-4 py-2 rounded shadow text-sm hover:bg-red-600"><i class="fas fa-file-pdf"></i> Download PDF Report</button>
+                    </div>
+                </div>
+
+                <!-- KPI Cards -->
+                <div class="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
+                    <div class="bg-blue-50 p-4 rounded-lg border border-blue-100 text-center">
+                        <p class="text-xs text-blue-500 font-bold uppercase">Class Mean Score</p>
+                        <p class="text-3xl font-bold text-blue-700">${classMean}</p>
+                    </div>
+                    <div class="bg-gray-50 p-4 rounded-lg border border-gray-200 text-center flex flex-col items-center justify-center">
+                        <p class="text-xs text-gray-500 font-bold uppercase mb-1">Overall Performance</p>
+                        <span class="px-3 py-1 text-xs rounded-full font-bold ${overallCbc.color}">${overallCbc.code} - ${overallCbc.label}</span>
+                    </div>
+                    <div class="bg-emerald-50 p-4 rounded-lg border border-emerald-100 text-center">
+                        <p class="text-xs text-emerald-500 font-bold uppercase">Exceeding (EE)</p>
+                        <p class="text-3xl font-bold text-emerald-700">${cbcCounts.EE}</p>
+                    </div>
+                    <div class="bg-red-50 p-4 rounded-lg border border-red-100 text-center">
+                        <p class="text-xs text-red-500 font-bold uppercase">Below (BE)</p>
+                        <p class="text-3xl font-bold text-red-700">${cbcCounts.BE}</p>
+                    </div>
+                </div>
+
+                <!-- Charts Area -->
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-8">
+                    <div class="bg-white border rounded p-4 shadow-sm">
+                        <canvas id="subjectChart" height="200"></canvas>
+                    </div>
+                    <div class="bg-white border rounded p-4 shadow-sm flex justify-center">
+                        <div style="width: 200px;"><canvas id="cbcChart"></canvas></div>
+                    </div>
+                </div>
+
+                <!-- Top Students Highlight -->
+                <div class="mb-6">
+                    <h3 class="text-sm font-bold text-gray-500 uppercase mb-3"><i class="fas fa-medal text-yellow-500"></i> Top Performers</h3>
+                    <div class="flex gap-4 overflow-x-auto pb-2">
+                        ${top3.map((s, i) => `
+                            <div class="bg-gradient-to-br from-brand-50 to-white border border-brand-100 p-3 rounded flex-1 min-w-[200px] flex items-center shadow-sm">
+                                <div class="text-2xl font-black text-brand-200 mr-3">#${i+1}</div>
+                                <div>
+                                    <p class="font-bold text-gray-800 text-sm">${s.name}</p>
+                                    <p class="text-xs text-gray-500">Mean: <span class="font-bold text-brand-600">${s.mean}</span></p>
+                                </div>
+                            </div>
+                        `).join('')}
+                    </div>
+                </div>
+
+                <!-- Full Merit List -->
+                <h3 class="text-sm font-bold text-gray-500 uppercase mb-3 border-b pb-2">Full Merit List</h3>
+                <div class="overflow-x-auto">
+                    <table class="min-w-full text-sm text-left whitespace-nowrap">
+                        <thead class="bg-gray-100 text-gray-600">
+                            <tr>
+                                <th class="py-2 px-3">Pos</th>
+                                <th class="py-2 px-3">Adm No</th>
+                                <th class="py-2 px-3">Name</th>
+                                <th class="py-2 px-3">Total</th>
+                                <th class="py-2 px-3">Mean</th>
+                                <th class="py-2 px-3">Grade</th>
+                                <th class="py-2 px-3 text-center">Report</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${results.map((r, index) => `
+                                <tr class="border-b hover:bg-gray-50 ${r.mean < 50 ? 'bg-red-50' : ''}">
+                                    <td class="py-2 px-3 font-bold text-gray-400">${index + 1}</td>
+                                    <td class="py-2 px-3 font-mono">${r.admNo}</td>
+                                    <td class="py-2 px-3 font-medium ${r.mean < 50 ? 'text-red-700' : ''}">${r.name}</td>
+                                    <td class="py-2 px-3 font-medium">${r.total}</td>
+                                    <td class="py-2 px-3 font-bold text-brand-700">${r.mean}</td>
+                                    <td class="py-2 px-3"><span class="px-2 py-0.5 rounded text-xs font-bold ${r.cbc.color}">${r.cbc.code}</span></td>
+                                    <td class="py-2 px-3 text-center">
+                                        <button onclick="generateStudentReportCard('${r.admNo}')" class="text-blue-500 hover:text-blue-700 bg-blue-50 p-1 rounded"><i class="fas fa-print"></i></button>
+                                    </td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        function renderCharts(data) {
+            // Cleanup existing charts to prevent canvas overlap issues
+            if(AppState.charts.bar) AppState.charts.bar.destroy();
+            if(AppState.charts.pie) AppState.charts.pie.destroy();
+
+            // 1. Subject Performance Bar Chart
+            const subData = Object.values(data.subjectAverages);
+            const ctxBar = document.getElementById('subjectChart').getContext('2d');
+            AppState.charts.bar = new Chart(ctxBar, {
+                type: 'bar',
+                data: {
+                    labels: subData.map(s => s.name.substring(0, 10)), // Truncate long names
+                    datasets: [{
+                        label: 'Subject Average (%)',
+                        data: subData.map(s => s.avg),
+                        backgroundColor: '#3b82f6',
+                        borderRadius: 4
+                    }]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    plugins: { legend: { display: false }, title: { display: true, text: 'Subject Mean Scores' } },
+                    scales: { y: { beginAtZero: true, max: 100 } }
+                }
+            });
+
+            // 2. CBC Distribution Pie Chart
+            const ctxPie = document.getElementById('cbcChart').getContext('2d');
+            AppState.charts.pie = new Chart(ctxPie, {
+                type: 'doughnut',
+                data: {
+                    labels: ['EE (≥85)', 'ME (70-84)', 'AE (50-69)', 'BE (<50)'],
+                    datasets: [{
+                        data: [data.cbcCounts.EE, data.cbcCounts.ME, data.cbcCounts.AE, data.cbcCounts.BE],
+                        backgroundColor: ['#10b981', '#3b82f6', '#f59e0b', '#ef4444'],
+                        borderWidth: 0
+                    }]
+                },
+                options: {
+                    responsive: true, maintainAspectRatio: false,
+                    plugins: { legend: { position: 'bottom', labels: { boxWidth: 10, font: {size: 10} } }, title: { display: true, text: 'CBC Grade Distribution' } }
+                }
+            });
+        }
+
+        // ==========================================
+        // 9. PDF GENERATION (jsPDF)
+        // ==========================================
+        window.generateClassPDF = (className) => {
+            const data = window.currentAnalysisData;
+            if(!data) return;
+
+            const doc = new window.jspdf.jsPDF();
+            
+            // Header
+            doc.setFontSize(18);
+            doc.setTextColor(30, 58, 138); // brand-900
+            doc.text(`CBC JSS Results Report`, 105, 15, { align: 'center' });
+            
+            doc.setFontSize(12);
+            doc.setTextColor(100);
+            doc.text(`Class: ${className} | Year: ${AppState.year} | ${AppState.term}`, 105, 22, { align: 'center' });
+            
+            // Generate Table Data
+            const tableColumn = ["Pos", "Adm No", "Name", "Total", "Mean", "Grade"];
+            const tableRows = [];
+
+            data.results.forEach((r, idx) => {
+                tableRows.push([
+                    idx + 1,
+                    r.admNo,
+                    r.name,
+                    r.total,
+                    r.mean,
+                    r.cbc.code
+                ]);
+            });
+
+            doc.autoTable({
+                head: [tableColumn],
+                body: tableRows,
+                startY: 30,
+                theme: 'grid',
+                styles: { fontSize: 9, cellPadding: 2 },
+                headStyles: { fillColor: [37, 99, 235], textColor: 255 }, // brand-600
+                alternateRowStyles: { fillColor: [249, 250, 251] },
+                didParseCell: function(data) {
+                    if (data.section === 'body' && data.column.index === 5) {
+                        const code = data.cell.raw;
+                        const t = CBC_THRESHOLDS.find(x => x.code === code);
+                        if(t) data.cell.styles.textColor = t.hex;
+                        data.cell.styles.fontStyle = 'bold';
+                    }
+                }
+            });
+
+            doc.save(`${className}_Results_${AppState.year}_${AppState.term.replace(' ','')}.pdf`);
+            showToast('PDF Downloaded successfully', 'success');
+        };
+
+        window.generateStudentReportCard = async (admNo) => {
+            const data = window.currentAnalysisData;
+            const student = data.results.find(r => r.admNo === admNo);
+            if(!student) return;
+
+            const doc = new window.jspdf.jsPDF({ orientation: 'p', unit: 'mm', format: 'a5' }); // A5 size for report card
+            
+            // Border
+            doc.setDrawColor(37, 99, 235);
+            doc.setLineWidth(1);
+            doc.rect(5, 5, 138, 200);
+
+            // Header
+            doc.setFontSize(16);
+            doc.setTextColor(37, 99, 235);
+            doc.text("STUDENT REPORT CARD", 74, 15, { align: 'center' });
+            doc.setFontSize(10);
+            doc.setTextColor(0);
+            doc.text(`Year: ${AppState.year}    |    ${AppState.term}`, 74, 22, { align: 'center' });
+            
+            doc.setLineWidth(0.5);
+            doc.line(10, 25, 138, 25);
+
+            // Student Details
+            doc.setFontSize(11);
+            doc.setFont("helvetica", "bold");
+            doc.text(`Name:`, 10, 35);
+            doc.setFont("helvetica", "normal");
+            doc.text(`${student.name}`, 30, 35);
+            
+            doc.setFont("helvetica", "bold");
+            doc.text(`Adm No:`, 10, 42);
+            doc.setFont("helvetica", "normal");
+            doc.text(`${student.admNo}`, 30, 42);
+
+            // Marks Table
+            const tableCol = ["Subject", "Score", "Grade"];
+            const tableRow = [];
+            
+            // We need original subject names mapped to marks
+            const subjects = await db.getAll('subjects');
+            
+            for(let subId in student.marks) {
+                const sName = subjects.find(s => s.id === subId)?.name || 'Unknown';
+                const score = student.marks[subId];
+                const grade = getCBCLevel(score);
+                tableRow.push([sName, score, grade ? grade.code : '']);
+            }
+
+            doc.autoTable({
+                head: [tableCol],
+                body: tableRow,
+                startY: 50,
+                theme: 'plain',
+                styles: { fontSize: 10, cellPadding: 3, lineColor: 200, lineWidth: 0.1 },
+                headStyles: { fillColor: [240, 240, 240], textColor: 0, fontStyle: 'bold' }
+            });
+
+            const finalY = doc.lastAutoTable.finalY + 10;
+
+            // Summary
+            doc.setFontSize(11);
+            doc.setFont("helvetica", "bold");
+            doc.text(`Total Marks: ${student.total}`, 10, finalY);
+            doc.text(`Mean Score: ${student.mean}`, 10, finalY + 7);
+            
+            doc.text(`CBC Level: ${student.cbc.code} - ${student.cbc.label}`, 10, finalY + 15);
+            
+            // Key
+            doc.setFontSize(8);
+            doc.setFont("helvetica", "normal");
+            doc.setTextColor(100);
+            doc.text("Grading Key:", 10, 185);
+            doc.text("EE (≥85) Exceeding | ME (70-84) Meeting | AE (50-69) Approaching | BE (<50) Below", 10, 190);
+
+            doc.save(`${student.admNo}_ReportCard.pdf`);
+        };
+
+        // ==========================================
+        // 10. INITIALIZATION
+        // ==========================================
+        window.onload = initApp;
+
+    </script>
+</body>
+</html>
